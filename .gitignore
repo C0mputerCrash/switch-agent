@@ -1,0 +1,17 @@
+build/
+out/
+__pycache__/
+*.o
+*.d
+*.elf
+*.nso
+*.npdm
+*.nsp
+*.nro
+*.nacp
+*.map
+*.pyc
+*.zip
+*.log
+*.jpg
+*.png

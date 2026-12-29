@@ -1,6 +1,7 @@
 # switch-agent
 
 Remote control, live screenshots, file transfer, and `.nro` deployment over Wi-Fi for Nintendo Switch (Atmosphère). Built for automated/unattended homebrew testing via CLI or MCP.
+Yes, this is 100% vibecoded with Gemini 4 Neon and reviewed and tested by Opus 5.6.
 
 ## Components
 

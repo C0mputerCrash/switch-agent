@@ -10,6 +10,7 @@ bool agent_input_is_attached(void);
 
 Result agent_input_attach(void);
 void agent_input_detach(void);
+void agent_input_poll_idle(void);
 
 /* Parse button expression like "A+B", "HOME", "ZL+ZR+PLUS" into HidNpadButton/HiddbgNpadButton mask */
 u64 agent_input_parse_buttons(const char* expr);

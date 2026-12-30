@@ -13,6 +13,10 @@ static HiddbgHdlsHandle g_controller_handle = {0};
 static bool g_hiddbg_ready = false;
 static bool g_hdls_attached = false;
 static bool g_controller_attached = false;
+static u64 g_last_input_tick = 0;
+static bool g_input_neutral = true;
+
+#define AGENT_INPUT_IDLE_DETACH_NS (10ULL * 1000000000ULL)
 
 static void sleep_ms(u32 ms)
 {
@@ -102,9 +106,19 @@ Result agent_input_attach(void)
 
     Result rc = hiddbgAttachHdlsVirtualDevice(&g_controller_handle, &device);
     if (R_FAILED(rc))
+    {
+        if (g_hdls_attached)
+        {
+            (void)hiddbgReleaseHdlsWorkBuffer(g_hdls_session);
+            g_hdls_attached = false;
+            memset(&g_hdls_session, 0, sizeof(g_hdls_session));
+        }
         return rc;
+    }
 
     g_controller_attached = true;
+    g_input_neutral = true;
+    g_last_input_tick = armGetSystemTick();
 
     /* Send neutral initial state and give Horizon OS a brief moment to register the controller */
     HiddbgHdlsState neutral;
@@ -130,6 +144,30 @@ void agent_input_detach(void)
         (void)hiddbgDetachHdlsVirtualDevice(g_controller_handle);
         g_controller_attached = false;
         memset(&g_controller_handle, 0, sizeof(g_controller_handle));
+    }
+
+    if (g_hdls_attached)
+    {
+        (void)hiddbgReleaseHdlsWorkBuffer(g_hdls_session);
+        g_hdls_attached = false;
+        memset(&g_hdls_session, 0, sizeof(g_hdls_session));
+    }
+
+    g_last_input_tick = 0;
+    g_input_neutral = true;
+}
+
+void agent_input_poll_idle(void)
+{
+    if (!g_hdls_attached && !g_controller_attached)
+        return;
+    if (!g_input_neutral)
+        return;
+
+    u64 now = armGetSystemTick();
+    if (g_last_input_tick != 0 && armTicksToNs(now - g_last_input_tick) >= AGENT_INPUT_IDLE_DETACH_NS)
+    {
+        agent_input_detach();
     }
 }
 
@@ -218,6 +256,10 @@ Result agent_input_set_state(u64 buttons, s32 lx, s32 ly, s32 rx, s32 ry, u32 ho
     if (R_FAILED(rc))
         return rc;
 
+    g_input_neutral = (buttons == 0 && state.analog_stick_l.x == 0 && state.analog_stick_l.y == 0 &&
+                       state.analog_stick_r.x == 0 && state.analog_stick_r.y == 0);
+    g_last_input_tick = armGetSystemTick();
+
     if (hold_ms > 0)
     {
         if (hold_ms > 30000) hold_ms = 30000;
@@ -228,12 +270,15 @@ Result agent_input_set_state(u64 buttons, s32 lx, s32 ly, s32 rx, s32 ry, u32 ho
         neutral.battery_level = 4;
         neutral.flags = 1;
         rc = hiddbgSetHdlsState(g_controller_handle, &neutral);
+        g_input_neutral = true;
+        g_last_input_tick = armGetSystemTick();
     }
 
     if (wait_ms > 0)
     {
         if (wait_ms > 30000) wait_ms = 30000;
         sleep_ms(wait_ms);
+        g_last_input_tick = armGetSystemTick();
     }
     return rc;
 }

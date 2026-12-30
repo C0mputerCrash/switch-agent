@@ -377,7 +377,7 @@ def main() -> None:
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "switch-agent", "version": "1.2.0"},
+                        "serverInfo": {"name": "switch-agent", "version": "1.2.1"},
                     },
                 }
             )

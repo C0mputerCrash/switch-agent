@@ -11,6 +11,7 @@ Yes, this is 100% vibecoded with Gemini 4 Neon and reviewed and tested by Opus 5
   - Streaming file upload/download (64 KiB chunks, negative tail offsets, HTTP `423` on locked files) & directory listing
   - Graceful app close (`HOME -> X -> A` with hard-kill fallback), hard kill, relaunch, and full crash/fatal log streaming
   - Cooperative multi-agent lock (`POST /lock`, `POST /unlock`, `X-Agent-Owner` header)
+  - 15-minute inactivity watchdog: auto-closes abandoned agent test apps, detaches the virtual controller, and resets `sys-clk` overrides / Home Menu OC (`POST /watchdog`, `POST /oc/reset`)
 - **`agent-runner`** (`agent-runner.nro`) — Full-RAM `.nro` loader listening on TCP `:28281` (up to 256 MiB NROs). Writes to any target directory under `/switch/` so relative game assets stay intact, sets `CWD` + `argv[0]`, and launches via `envSetNextLoad()` with `_NXLINK_` stdio support.
 - **`client/`** — Pure Python 3 stdlib CLI (`switch_agent.py`) and stdio MCP server (`switch_agent_mcp.py`).
 
@@ -42,10 +43,12 @@ python client/switch_agent.py list /switch/gamexy
 python client/switch_agent.py download /switch/gamexy/latest.log tail.log --offset -16384
 python client/switch_agent.py crash --out crash.log
 
-# App lifecycle & multi-agent lock
+# App lifecycle, multi-agent lock & inactivity watchdog (15 min default)
 python client/switch_agent.py lock my-agent --ttl 1800
 python client/switch_agent.py --owner my-agent close
 python client/switch_agent.py unlock my-agent
+python client/switch_agent.py watchdog --timeout 7200   # override for long runs (0=disable)
+python client/switch_agent.py oc-reset                 # clear sys-clk overrides / Home OC
 ```
 
 ### MCP Server
@@ -79,6 +82,8 @@ python client/switch_agent.py unlock my-agent
 | `POST /input/{click,state,touch,sequence}` | Virtual Pro Controller / touch input |
 | `POST /controller/{attach,detach}` | Attach/detach virtual controller |
 | `POST /app/{close,kill,relaunch,launch}` | Graceful close, hard kill, relaunch, or launch existing `.nro` |
+| `POST /watchdog` | Configure/arm/disarm inactivity dead-man's switch (`timeout_s`, `arm`, `reset_oc`, `persist`) |
+| `POST /oc/reset` | Clear `sys-clk` temporary overrides and disable Home Menu OC if active |
 
 Mutating `POST` endpoints enforce `X-Agent-Owner` against the active lock (`423 Locked` on mismatch).
 

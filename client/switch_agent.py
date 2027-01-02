@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Switch Agent PC Client & CLI (v1.2.0)
+Switch Agent PC Client & CLI (v1.3.0)
 Talks to sys-agent (TCP 7777) and agent-runner.nro (TCP 28281) over LAN,
 plus optional nxlinkStdio log receiver on TCP 28771.
 Pure Python 3 standard library — zero external dependencies.
@@ -177,6 +177,33 @@ class SwitchAgent:
         if res.get("ok") and eff_owner == self.owner:
             self.owner = ""
         return res
+
+    def watchdog(
+        self,
+        timeout_s: Optional[int] = None,
+        arm: Optional[bool] = None,
+        reset_oc: Optional[bool] = None,
+        persist: bool = False,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if timeout_s is not None:
+            payload["timeout_s"] = int(timeout_s)
+        if arm is not None:
+            payload["arm"] = 1 if arm else 0
+        if reset_oc is not None:
+            payload["reset_oc"] = 1 if reset_oc else 0
+        if persist:
+            payload["persist"] = 1
+        return self._json("POST", "/watchdog", payload)
+
+    def reset_oc(self, check_home: bool = True) -> Dict[str, Any]:
+        return self._json("POST", "/oc/reset", {"check_home": 1 if check_home else 0})
+
+    def _arm_watchdog_best_effort(self) -> None:
+        try:
+            self.watchdog(arm=True)
+        except OSError:
+            pass
 
     def screenshot(self, out_path: Optional[str] = None, layer: str = "default") -> bytes:
         q = f"?layer={urllib.parse.quote(layer)}" if layer else ""
@@ -516,6 +543,7 @@ class SwitchAgent:
             if ok:
                 launched = True
                 detail = {"runner_reply": reply}
+                self._arm_watchdog_best_effort()
 
         if not launched:
             method = "sys_agent_launch"
@@ -570,6 +598,7 @@ class SwitchAgent:
             if ok:
                 launched = True
                 detail = {"runner_reply": reply}
+                self._arm_watchdog_best_effort()
 
         if not launched:
             method = "upload_and_relaunch"
@@ -613,7 +642,7 @@ class SwitchAgent:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Switch Agent CLI v1.2.0")
+    parser = argparse.ArgumentParser(description="Switch Agent CLI v1.3.0")
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"Switch IP (default {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"sys-agent port (default {DEFAULT_PORT})")
     parser.add_argument("--runner-port", type=int, default=DEFAULT_RUNNER_PORT, help="agent-runner port (default 28281)")
@@ -624,6 +653,14 @@ def main() -> int:
     sub.add_parser("attach")
     sub.add_parser("detach")
     sub.add_parser("crashes")
+    sub.add_parser("oc-reset")
+
+    p_wd = sub.add_parser("watchdog")
+    p_wd.add_argument("--timeout", type=int, default=None, help="Inactivity timeout in seconds (0=disable, default 900)")
+    p_wd.add_argument("--arm", action="store_true", help="Arm the inactivity watchdog")
+    p_wd.add_argument("--disarm", action="store_true", help="Disarm the inactivity watchdog")
+    p_wd.add_argument("--no-reset-oc", action="store_true", help="Do not reset sys-clk OC on timeout")
+    p_wd.add_argument("--persist", action="store_true", help="Persist timeout_s to /config/sys-agent/watchdog.txt")
 
     p_crash = sub.add_parser("crash")
     p_crash.add_argument("--out", default="", help="Optional local file to save the full crash report")
@@ -699,6 +736,12 @@ def main() -> int:
         print(json.dumps(agent.lock(args.lock_owner, ttl_s=args.ttl), indent=2))
     elif args.cmd == "unlock":
         print(json.dumps(agent.unlock(args.unlock_owner, force=args.force), indent=2))
+    elif args.cmd == "oc-reset":
+        print(json.dumps(agent.reset_oc(), indent=2))
+    elif args.cmd == "watchdog":
+        arm_val = True if args.arm else (False if args.disarm else None)
+        reset_oc_val = False if args.no_reset_oc else None
+        print(json.dumps(agent.watchdog(timeout_s=args.timeout, arm=arm_val, reset_oc=reset_oc_val, persist=args.persist), indent=2))
     elif args.cmd == "attach":
         print(json.dumps(agent.attach(), indent=2))
     elif args.cmd == "detach":

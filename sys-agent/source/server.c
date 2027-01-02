@@ -1,5 +1,6 @@
 #include "server.h"
 #include "input.h"
+#include "oc.h"
 #include "proc.h"
 #include "screen.h"
 
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 #define STREAM_CHUNK_SIZE 0x10000 /* 64 KiB streaming I/O buffer */
+#define DEFAULT_WATCHDOG_TIMEOUT_S 900 /* 15 minutes inactivity dead-man's switch */
 
 static int g_listen_fd = -1;
 static time_t g_start_time = 0;
@@ -29,6 +31,122 @@ static time_t g_start_time = 0;
 /* Cooperative inter-agent lock state */
 static char g_lock_owner[64] = "";
 static time_t g_lock_expires_at = 0;
+
+/* Inactivity watchdog (dead-man's switch for abandoned agent runs) */
+static u32  g_watchdog_timeout_s = DEFAULT_WATCHDOG_TIMEOUT_S;
+static bool g_watchdog_reset_oc = true;
+static bool g_watchdog_cfg_loaded = false;
+static bool g_watchdog_armed = false;
+static u64  g_watchdog_last_tick = 0;
+static u64  g_watchdog_tid = 0;
+static u32  g_watchdog_triggers = 0;
+
+static void watchdog_load_config(void)
+{
+    if (g_watchdog_cfg_loaded)
+        return;
+    g_watchdog_cfg_loaded = true;
+
+    FILE* fp = fopen("/config/sys-agent/watchdog.txt", "r");
+    if (!fp)
+        return;
+
+    char buf[64] = {0};
+    if (fgets(buf, sizeof(buf), fp))
+    {
+        int val = atoi(buf);
+        if (val == 0)
+            g_watchdog_timeout_s = 0;
+        else if (val >= 30 && val <= 86400)
+            g_watchdog_timeout_s = (u32)val;
+    }
+    fclose(fp);
+}
+
+static void watchdog_arm(u64 tid)
+{
+    if (g_watchdog_timeout_s == 0)
+        return;
+
+    g_watchdog_armed = true;
+    g_watchdog_last_tick = armGetSystemTick();
+    if (tid != 0)
+    {
+        g_watchdog_tid = tid;
+    }
+    else if (g_watchdog_tid == 0)
+    {
+        u64 cur_tid = 0;
+        if (agent_proc_get_active(NULL, &cur_tid) && cur_tid != 0)
+            g_watchdog_tid = cur_tid;
+    }
+}
+
+static void watchdog_touch(void)
+{
+    if (g_watchdog_armed)
+        g_watchdog_last_tick = armGetSystemTick();
+}
+
+static void watchdog_disarm(void)
+{
+    g_watchdog_armed = false;
+    g_watchdog_last_tick = 0;
+    g_watchdog_tid = 0;
+}
+
+static u64 watchdog_remaining_s(void)
+{
+    if (!g_watchdog_armed || g_watchdog_timeout_s == 0 || g_watchdog_last_tick == 0)
+        return 0;
+
+    u64 elapsed_s = armTicksToNs(armGetSystemTick() - g_watchdog_last_tick) / 1000000000ULL;
+    if (elapsed_s >= g_watchdog_timeout_s)
+        return 0;
+    return (u64)g_watchdog_timeout_s - elapsed_s;
+}
+
+static void watchdog_poll(void)
+{
+    if (!g_watchdog_armed || g_watchdog_timeout_s == 0 || g_watchdog_last_tick == 0)
+        return;
+
+    /* Protect manual gaming: latch TID once app starts; disarm if user switched to a different title */
+    u64 cur_pid = 0, cur_tid = 0;
+    bool running = agent_proc_get_active(&cur_pid, &cur_tid);
+    if (running && cur_tid != 0)
+    {
+        if (g_watchdog_tid == 0)
+        {
+            g_watchdog_tid = cur_tid;
+        }
+        else if (cur_tid != g_watchdog_tid)
+        {
+            watchdog_disarm();
+            return;
+        }
+    }
+
+    u64 elapsed_s = armTicksToNs(armGetSystemTick() - g_watchdog_last_tick) / 1000000000ULL;
+    if (elapsed_s < g_watchdog_timeout_s)
+        return;
+
+    /* Dead-man's switch fired: disarm, close abandoned test app cleanly, detach controller, reset OC */
+    watchdog_disarm();
+
+    if (running)
+        (void)agent_proc_close_graceful(8000, false, NULL, NULL, NULL);
+
+    agent_input_detach();
+
+    if (g_watchdog_reset_oc)
+        agent_oc_reset(true, NULL);
+
+    /* Release any stale lock left by the stalled agent */
+    g_lock_owner[0] = '\0';
+    g_lock_expires_at = 0;
+    ++g_watchdog_triggers;
+}
 
 static void lock_refresh(void)
 {
@@ -843,7 +961,10 @@ static void handle_client(int fd)
     {
         if (!check_lock_owner(fd, req_owner))
             return;
+        watchdog_touch();
         handle_upload(fd, query, body_ptr, body_have, content_len);
+        if (extract_bool(query, "launch", false) || strstr(query, ".nro") != NULL)
+            watchdog_arm(0);
         return;
     }
 
@@ -871,10 +992,14 @@ static void handle_client(int fd)
     body_ptr[body_have] = '\0';
     const char* params = (body_have > 0) ? (const char*)body_ptr : query;
 
+    /* Any agent request other than /health refreshes an already-armed watchdog */
+    if (strcmp(raw_target, "/health") != 0)
+        watchdog_touch();
+
     /* Read-only & lock management routes */
     if (strcasecmp(method, "GET") == 0 && strcmp(raw_target, "/health") == 0)
     {
-        send_json(fd, 200, "OK", "{\"ok\":true,\"name\":\"sys-agent\",\"version\":\"1.2.1\"}");
+        send_json(fd, 200, "OK", "{\"ok\":true,\"name\":\"sys-agent\",\"version\":\"1.3.0\"}");
     }
     else if (strcasecmp(method, "GET") == 0 && strcmp(raw_target, "/status") == 0)
     {
@@ -888,13 +1013,16 @@ static void handle_client(int fd)
         char esc_owner[140];
         json_escape(g_lock_owner, esc_owner, sizeof(esc_owner));
 
-        char json[1024];
+        char json[1280];
         snprintf(json, sizeof(json),
-                 "{\"ok\":true,\"version\":\"1.2.1\",\"uptime_s\":%lld,"
+                 "{\"ok\":true,\"version\":\"1.3.0\",\"uptime_s\":%lld,"
                  "\"app_running\":%s,\"pid\":%" PRIu64 ",\"program_id\":\"0x%016" PRIX64 "\","
                  "\"hiddbg_ok\":%s,\"capssc_ok\":%s,\"pm_ok\":%s,"
                  "\"controller_attached\":%s,\"latest_crash\":\"%s\","
-                 "\"lock_owner\":\"%s\",\"lock_remaining_s\":%lld}",
+                 "\"lock_owner\":\"%s\",\"lock_remaining_s\":%lld,"
+                 "\"watchdog_armed\":%s,\"watchdog_timeout_s\":%u,"
+                 "\"watchdog_remaining_s\":%" PRIu64 ",\"watchdog_reset_oc\":%s,"
+                 "\"watchdog_triggers\":%u}",
                  (long long)(time(NULL) - g_start_time),
                  running ? "true" : "false", pid, tid,
                  agent_input_is_ready() ? "true" : "false",
@@ -902,8 +1030,88 @@ static void handle_client(int fd)
                  agent_proc_is_ready() ? "true" : "false",
                  agent_input_is_attached() ? "true" : "false",
                  crash_path,
-                 esc_owner, lock_remaining_s());
+                 esc_owner, lock_remaining_s(),
+                 g_watchdog_armed ? "true" : "false",
+                 g_watchdog_timeout_s,
+                 watchdog_remaining_s(),
+                 g_watchdog_reset_oc ? "true" : "false",
+                 g_watchdog_triggers);
         send_json(fd, 200, "OK", json);
+    }
+    else if (strcasecmp(method, "POST") == 0 && strcmp(raw_target, "/watchdog") == 0)
+    {
+        if (!check_lock_owner(fd, req_owner)) return;
+
+        char val[32] = "";
+        if (extract_param(params, "timeout_s", val, sizeof(val)) && val[0] != '\0')
+        {
+            s32 t = atoi(val);
+            if (t <= 0)
+            {
+                g_watchdog_timeout_s = 0;
+                watchdog_disarm();
+            }
+            else
+            {
+                if (t < 30) t = 30;
+                if (t > 86400) t = 86400;
+                g_watchdog_timeout_s = (u32)t;
+            }
+            if (extract_bool(params, "persist", false))
+            {
+                mkdir_parents("/config/sys-agent/watchdog.txt");
+                FILE* wfp = fopen("/config/sys-agent/watchdog.txt", "wb");
+                if (wfp)
+                {
+                    fprintf(wfp, "%u\n", g_watchdog_timeout_s);
+                    fclose(wfp);
+                }
+            }
+        }
+
+        if (extract_param(params, "reset_oc", val, sizeof(val)) && val[0] != '\0')
+            g_watchdog_reset_oc = extract_bool(params, "reset_oc", true);
+
+        if (extract_param(params, "arm", val, sizeof(val)) && val[0] != '\0')
+        {
+            if (extract_bool(params, "arm", false))
+                watchdog_arm(0);
+            else
+                watchdog_disarm();
+        }
+        else if (g_watchdog_armed)
+        {
+            watchdog_touch();
+        }
+
+        char resp[320];
+        snprintf(resp, sizeof(resp),
+                 "{\"ok\":true,\"watchdog_armed\":%s,\"watchdog_timeout_s\":%u,"
+                 "\"watchdog_remaining_s\":%" PRIu64 ",\"watchdog_reset_oc\":%s,"
+                 "\"watchdog_triggers\":%u}",
+                 g_watchdog_armed ? "true" : "false",
+                 g_watchdog_timeout_s,
+                 watchdog_remaining_s(),
+                 g_watchdog_reset_oc ? "true" : "false",
+                 g_watchdog_triggers);
+        send_json(fd, 200, "OK", resp);
+    }
+    else if (strcasecmp(method, "POST") == 0 && strcmp(raw_target, "/oc/reset") == 0)
+    {
+        if (!check_lock_owner(fd, req_owner)) return;
+        bool check_home = extract_bool(params, "check_home", true);
+        AgentOcResetResult oc;
+        agent_oc_reset(check_home, &oc);
+        char resp[256];
+        snprintf(resp, sizeof(resp),
+                 "{\"ok\":true,\"sysclk_running\":%s,\"api_version\":%u,"
+                 "\"overrides_cleared\":%s,\"home_oc_detected\":%s,\"sysclk_disabled\":%s}",
+                 oc.sysclk_running ? "true" : "false",
+                 oc.api_version,
+                 oc.overrides_cleared ? "true" : "false",
+                 oc.home_oc_detected ? "true" : "false",
+                 oc.sysclk_disabled ? "true" : "false");
+        send_json(fd, 200, "OK", resp);
     }
     else if (strcasecmp(method, "POST") == 0 && strcmp(raw_target, "/lock") == 0)
     {
@@ -932,6 +1140,7 @@ static void handle_client(int fd)
 
         snprintf(g_lock_owner, sizeof(g_lock_owner), "%s", owner);
         g_lock_expires_at = time(NULL) + (time_t)ttl_s;
+        watchdog_arm(0);
 
         char esc_owner[140];
         json_escape(g_lock_owner, esc_owner, sizeof(esc_owner));
@@ -960,6 +1169,9 @@ static void handle_client(int fd)
 
         g_lock_owner[0] = '\0';
         g_lock_expires_at = 0;
+        /* Only disarm watchdog on unlock if no test app was left running */
+        if (!agent_proc_get_active(NULL, NULL))
+            watchdog_disarm();
         send_json(fd, 200, "OK", "{\"ok\":true,\"lock_owner\":\"\",\"lock_remaining_s\":0}");
     }
     else if (strcasecmp(method, "GET") == 0 && strcmp(raw_target, "/screenshot") == 0)
@@ -1019,6 +1231,8 @@ static void handle_client(int fd)
         u32 wait_ms = (u32)extract_int(params, "wait_ms", 150);
         u64 mask = agent_input_parse_buttons(buttons_str);
         Result rc = agent_input_click(mask, hold_ms, wait_ms);
+        if (R_SUCCEEDED(rc))
+            watchdog_arm(0);
         char resp[160];
         snprintf(resp, sizeof(resp), "{\"ok\":%s,\"buttons\":\"%s\",\"rc\":\"0x%x\"}",
                  R_SUCCEEDED(rc) ? "true" : "false", buttons_str, rc);
@@ -1037,6 +1251,8 @@ static void handle_client(int fd)
         u32 wait_ms = (u32)extract_int(params, "wait_ms", 0);
         u64 mask = agent_input_parse_buttons(buttons_str);
         Result rc = agent_input_set_state(mask, lx, ly, rx, ry, hold_ms, wait_ms);
+        if (R_SUCCEEDED(rc))
+            watchdog_arm(0);
         char resp[128];
         snprintf(resp, sizeof(resp), "{\"ok\":%s,\"rc\":\"0x%x\"}", R_SUCCEEDED(rc) ? "true" : "false", rc);
         send_json(fd, R_SUCCEEDED(rc) ? 200 : 500, R_SUCCEEDED(rc) ? "OK" : "Internal Server Error", resp);
@@ -1049,6 +1265,8 @@ static void handle_client(int fd)
         u32 hold_ms = (u32)extract_int(params, "hold_ms", 100);
         u32 wait_ms = (u32)extract_int(params, "wait_ms", 150);
         Result rc = agent_input_touch((u32)(x < 0 ? 0 : x), (u32)(y < 0 ? 0 : y), hold_ms, wait_ms);
+        if (R_SUCCEEDED(rc))
+            watchdog_arm(0);
         char resp[128];
         snprintf(resp, sizeof(resp), "{\"ok\":%s,\"x\":%d,\"y\":%d,\"rc\":\"0x%x\"}",
                  R_SUCCEEDED(rc) ? "true" : "false", x, y, rc);
@@ -1058,6 +1276,8 @@ static void handle_client(int fd)
     {
         if (!check_lock_owner(fd, req_owner)) return;
         int steps = agent_input_run_sequence((const char*)body_ptr);
+        if (steps > 0)
+            watchdog_arm(0);
         char resp[128];
         snprintf(resp, sizeof(resp), "{\"ok\":%s,\"steps\":%d}", steps >= 0 ? "true" : "false", steps);
         send_json(fd, steps >= 0 ? 200 : 500, steps >= 0 ? "OK" : "Internal Server Error", resp);
@@ -1069,6 +1289,12 @@ static void handle_client(int fd)
         u64 killed_pid = 0;
         bool was_running = false;
         Result rc = agent_proc_kill_active(&killed_pid, &was_running, dismiss, false);
+        if (R_SUCCEEDED(rc))
+        {
+            watchdog_disarm();
+            if (extract_bool(params, "reset_oc", false))
+                agent_oc_reset(true, NULL);
+        }
         char resp[192];
         snprintf(resp, sizeof(resp),
                  "{\"ok\":%s,\"was_running\":%s,\"killed_pid\":%" PRIu64 ",\"dismissed\":%s,\"rc\":\"0x%x\"}",
@@ -1085,6 +1311,12 @@ static void handle_client(int fd)
         bool was_running = false;
         bool used_force = false;
         Result rc = agent_proc_close_graceful(timeout_ms, false, &closed_pid, &was_running, &used_force);
+        if (R_SUCCEEDED(rc))
+        {
+            watchdog_disarm();
+            if (extract_bool(params, "reset_oc", false))
+                agent_oc_reset(true, NULL);
+        }
         const char* close_method = !was_running ? "none" : (used_force ? "force_kill" : "home_close");
         char resp[256];
         snprintf(resp, sizeof(resp),
@@ -1101,6 +1333,8 @@ static void handle_client(int fd)
         u32 wait_ms = (u32)extract_int(params, "wait_ms", 5000);
         u64 pid = 0, tid = 0;
         Result rc = agent_proc_relaunch(user_select, wait_ms, force_kill, &pid, &tid);
+        if (R_SUCCEEDED(rc))
+            watchdog_arm(tid);
         char resp[256];
         snprintf(resp, sizeof(resp),
                  "{\"ok\":%s,\"app_running\":%s,\"pid\":%" PRIu64 ",\"program_id\":\"0x%016" PRIX64 "\",\"rc\":\"0x%x\"}",
@@ -1135,6 +1369,8 @@ static void handle_client(int fd)
         u32 wait_ms = (u32)extract_int(params, "wait_ms", 5000);
         u64 pid = 0, tid = 0;
         Result rc = agent_proc_relaunch(user_select, wait_ms, force_kill, &pid, &tid);
+        if (R_SUCCEEDED(rc))
+            watchdog_arm(tid);
         char resp[384];
         snprintf(resp, sizeof(resp),
                  "{\"ok\":%s,\"path\":\"%s\",\"app_running\":%s,\"pid\":%" PRIu64 ",\"program_id\":\"0x%016" PRIX64 "\",\"rc\":\"0x%x\"}",
@@ -1150,7 +1386,9 @@ static void handle_client(int fd)
 
 int agent_server_init(uint16_t port)
 {
-    g_start_time = time(NULL);
+    if (g_start_time == 0)
+        g_start_time = time(NULL);
+    watchdog_load_config();
 
     g_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (g_listen_fd < 0)
@@ -1216,6 +1454,7 @@ bool agent_server_poll(void)
     if (rc == 0)
     {
         agent_input_poll_idle();
+        watchdog_poll();
         return true;
     }
 
@@ -1236,5 +1475,6 @@ bool agent_server_poll(void)
     }
 
     agent_input_poll_idle();
+    watchdog_poll();
     return true;
 }

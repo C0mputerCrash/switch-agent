@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pure-stdlib MCP (Model Context Protocol) stdio server for unattended Nintendo Switch testing (v1.2.0).
+Pure-stdlib MCP (Model Context Protocol) stdio server for unattended Nintendo Switch testing (v1.3.0).
 Exposes controller input, direct-from-RAM JPEG screenshots (as native MCP image blocks),
 streaming file download/upload, directory listing, cooperative multi-agent locking,
 graceful app close / kill / relaunch, .nro deployment (up to 256 MiB), and full crash reports.
@@ -240,6 +240,29 @@ TOOLS: List[Dict[str, Any]] = [
         "description": "Detach the virtual Pro Controller so physical Joy-Cons/controllers behave normally.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "switch_watchdog",
+        "description": "Configure, arm, or disarm sys-agent's inactivity dead-man's switch (default 900s / 15 min: auto-closes abandoned test app, detaches virtual controller, and resets sys-clk OC).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "timeout_s": {"type": "integer", "description": "Inactivity timeout in seconds (0 disables, 30..86400, default 900)."},
+                "arm": {"type": "boolean", "description": "Explicitly arm (true) or disarm (false) the watchdog."},
+                "reset_oc": {"type": "boolean", "description": "Whether to clear sys-clk overrides / Home Menu OC when triggered (default true)."},
+                "persist": {"type": "boolean", "default": False, "description": "Persist timeout_s to /config/sys-agent/watchdog.txt."},
+            },
+        },
+    },
+    {
+        "name": "switch_reset_oc",
+        "description": "Clear temporary sys-clk CPU/GPU/MEM overrides and disable sys-clk if OC is still active in the Home Menu.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "check_home": {"type": "boolean", "default": True},
+            },
+        },
+    },
 ]
 
 
@@ -344,6 +367,17 @@ def handle_tool(agent: SwitchAgent, name: str, args: Dict[str, Any]) -> Dict[str
             return {"content": [{"type": "text", "text": out}]}
         if name == "switch_detach_controller":
             return {"content": [{"type": "text", "text": json.dumps(agent.detach(), indent=2)}]}
+        if name == "switch_watchdog":
+            res = agent.watchdog(
+                timeout_s=int(args["timeout_s"]) if "timeout_s" in args and args["timeout_s"] is not None else None,
+                arm=bool(args["arm"]) if "arm" in args and args["arm"] is not None else None,
+                reset_oc=bool(args["reset_oc"]) if "reset_oc" in args and args["reset_oc"] is not None else None,
+                persist=bool(args.get("persist", False)),
+            )
+            return {"content": [{"type": "text", "text": json.dumps(res, indent=2)}]}
+        if name == "switch_reset_oc":
+            res = agent.reset_oc(check_home=bool(args.get("check_home", True)))
+            return {"content": [{"type": "text", "text": json.dumps(res, indent=2)}]}
         return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
     except Exception as exc:
         return {"isError": True, "content": [{"type": "text", "text": f"Error: {exc}"}]}
@@ -377,7 +411,7 @@ def main() -> None:
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "switch-agent", "version": "1.2.1"},
+                        "serverInfo": {"name": "switch-agent", "version": "1.3.0"},
                     },
                 }
             )

@@ -1,4 +1,5 @@
 #include "input.h"
+#include "power.h"
 #include "proc.h"
 #include "screen.h"
 #include "server.h"
@@ -68,6 +69,7 @@ void __appInit(void)
         g_socket_ok = true;
 
     /* Optional services — best effort, never fatalThrow */
+    (void)agent_power_init();
     (void)agent_input_init();
     (void)agent_screen_init();
     (void)agent_proc_init();
@@ -81,6 +83,7 @@ void __appExit(void)
     agent_proc_exit();
     agent_screen_exit();
     agent_input_exit();
+    agent_power_exit();
     if (g_socket_ok)
         socketExit();
     timeExit();
@@ -107,6 +110,26 @@ static uint16_t read_configured_port(void)
     return SYS_AGENT_DEFAULT_PORT;
 }
 
+static void handle_sleep_until_wake(void)
+{
+    /* Quiesce all BSD sockets and HDLS work buffer before acknowledging sleep,
+     * preventing omm 2165-1001 (PmRequestAborted) during suspend/wake. */
+    agent_server_exit();
+    agent_input_detach();
+    agent_power_ack();
+
+    while (true)
+    {
+        AgentPowerEvent ev = agent_power_wait(UINT64_MAX);
+        if (ev == AgentPowerEvent_None)
+            continue;
+
+        agent_power_ack();
+        if (ev == AgentPowerEvent_Wake)
+            break;
+    }
+}
+
 int main(int argc, char** argv)
 {
     (void)argc;
@@ -114,25 +137,66 @@ int main(int argc, char** argv)
 
     if (!g_socket_ok)
     {
-        /* Stay idle rather than fatal-crashing Horizon OS */
+        /* Stay idle rather than fatal-crashing Horizon OS, still acking PSC events */
         while (true)
-            svcSleepThread(5000000000ULL);
+        {
+            AgentPowerEvent ev = agent_power_wait(5000000000ULL);
+            if (ev != AgentPowerEvent_None)
+                agent_power_ack();
+        }
     }
 
     uint16_t port = read_configured_port();
 
     while (true)
     {
+        AgentPowerEvent pre = agent_power_poll();
+        if (pre == AgentPowerEvent_Sleep)
+        {
+            handle_sleep_until_wake();
+            continue;
+        }
+        else if (pre == AgentPowerEvent_Wake)
+        {
+            agent_power_ack();
+        }
+
         if (agent_server_init(port) == 0)
         {
+            bool slept = false;
             while (agent_server_poll())
             {
-                /* Serving requests cleanly via poll() */
+                AgentPowerEvent ev = agent_power_poll();
+                if (ev == AgentPowerEvent_Sleep)
+                {
+                    handle_sleep_until_wake();
+                    slept = true;
+                    break;
+                }
+                else if (ev == AgentPowerEvent_Wake)
+                {
+                    agent_power_ack();
+                }
             }
             agent_server_exit();
+            if (!slept)
+            {
+                AgentPowerEvent ev = agent_power_wait(500000000ULL);
+                if (ev == AgentPowerEvent_Sleep)
+                    handle_sleep_until_wake();
+                else if (ev == AgentPowerEvent_Wake)
+                    agent_power_ack();
+            }
         }
-        /* Wait 1s before re-binding (e.g. Wi-Fi reconnecting after standby) */
-        svcSleepThread(1000000000ULL);
+        else
+        {
+            /* Wait 500ms before re-binding (e.g. Wi-Fi reconnecting after wake), reacting immediately to PSC */
+            AgentPowerEvent ev = agent_power_wait(500000000ULL);
+            if (ev == AgentPowerEvent_Sleep)
+                handle_sleep_until_wake();
+            else if (ev == AgentPowerEvent_Wake)
+                agent_power_ack();
+        }
     }
 
     return 0;

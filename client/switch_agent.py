@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Switch Agent PC Client & CLI (v1.3.0)
+Switch Agent PC Client & CLI (v1.3.1)
 Talks to sys-agent (TCP 7777) and agent-runner.nro (TCP 28281) over LAN,
 plus optional nxlinkStdio log receiver on TCP 28771.
 Pure Python 3 standard library — zero external dependencies.
@@ -642,7 +642,7 @@ class SwitchAgent:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Switch Agent CLI v1.3.0")
+    parser = argparse.ArgumentParser(description="Switch Agent CLI v1.3.1")
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"Switch IP (default {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"sys-agent port (default {DEFAULT_PORT})")
     parser.add_argument("--runner-port", type=int, default=DEFAULT_RUNNER_PORT, help="agent-runner port (default 28281)")

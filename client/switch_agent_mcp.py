@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pure-stdlib MCP (Model Context Protocol) stdio server for unattended Nintendo Switch testing (v1.3.0).
+Pure-stdlib MCP (Model Context Protocol) stdio server for unattended Nintendo Switch testing (v1.3.1).
 Exposes controller input, direct-from-RAM JPEG screenshots (as native MCP image blocks),
 streaming file download/upload, directory listing, cooperative multi-agent locking,
 graceful app close / kill / relaunch, .nro deployment (up to 256 MiB), and full crash reports.
@@ -411,7 +411,7 @@ def main() -> None:
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "switch-agent", "version": "1.3.0"},
+                        "serverInfo": {"name": "switch-agent", "version": "1.3.1"},
                     },
                 }
             )

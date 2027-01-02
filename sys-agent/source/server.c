@@ -999,7 +999,7 @@ static void handle_client(int fd)
     /* Read-only & lock management routes */
     if (strcasecmp(method, "GET") == 0 && strcmp(raw_target, "/health") == 0)
     {
-        send_json(fd, 200, "OK", "{\"ok\":true,\"name\":\"sys-agent\",\"version\":\"1.3.0\"}");
+        send_json(fd, 200, "OK", "{\"ok\":true,\"name\":\"sys-agent\",\"version\":\"1.3.1\"}");
     }
     else if (strcasecmp(method, "GET") == 0 && strcmp(raw_target, "/status") == 0)
     {
@@ -1015,7 +1015,7 @@ static void handle_client(int fd)
 
         char json[1280];
         snprintf(json, sizeof(json),
-                 "{\"ok\":true,\"version\":\"1.3.0\",\"uptime_s\":%lld,"
+                 "{\"ok\":true,\"version\":\"1.3.1\",\"uptime_s\":%lld,"
                  "\"app_running\":%s,\"pid\":%" PRIu64 ",\"program_id\":\"0x%016" PRIX64 "\","
                  "\"hiddbg_ok\":%s,\"capssc_ok\":%s,\"pm_ok\":%s,"
                  "\"controller_attached\":%s,\"latest_crash\":\"%s\","
